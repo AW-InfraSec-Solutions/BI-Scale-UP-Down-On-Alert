@@ -1,0 +1,178 @@
+{
+  "definition": {
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "1.0.0.0",
+    "parameters": {
+      "tenantId": { "type": "String" },
+      "clientId": { "type": "String" },
+      "clientSecret": { "type": "SecureString" },
+      "subscriptionId": { "type": "String" },
+      "resourceGroup": { "type": "String" },
+      "capacityName": { "type": "String" },
+      "targetSkuOnFired": { "type": "String", "defaultValue": "A2" },    
+      "targetSkuOnResolved": { "type": "String", "defaultValue": "A1" }  
+    },
+    "triggers": {
+      "When_an_HTTP_request_is_received": {
+        "type": "Request",
+        "kind": "Http",
+        "inputs": {
+          "schema": {
+            "type": "object",
+            "properties": {
+              "schemaId": { "type": "string" },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "essentials": {
+                    "type": "object",
+                    "properties": {
+                      "alertId": { "type": "string" },
+                      "alertRule": { "type": "string" },
+                      "severity": { "type": "string" },
+                      "signalType": { "type": "string" },
+                      "monitorCondition": { "type": "string" },
+                      "monitoringService": { "type": "string" },
+                      "alertTargetIDs": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                      },
+                      "configurationItems": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                      },
+                      "originAlertId": { "type": "string" },
+                      "firedDateTime": { "type": "string" },
+                      "resolvedDateTime": { "type": "string" },
+                      "description": { "type": "string" },
+                      "essentialsVersion": { "type": "string" },
+                      "alertContextVersion": { "type": "string" }
+                    },
+                    "required": [ "monitorCondition" ]
+                  },
+                  "alertContext": {
+                    "type": "object"
+                  }
+                },
+                "required": [ "essentials" ]
+              }
+            },
+            "required": [ "data" ]
+          }
+        }
+      }
+    },
+    "actions": {
+      "Get_AAD_Token": {
+        "type": "Http",
+        "runAfter": {},
+        "inputs": {
+          "method": "POST",
+          "uri": "@{concat('https://login.microsoftonline.com/', parameters('tenantId'), '/oauth2/v2.0/token')}",
+          "headers": {
+            "Content-Type": "application/x-www-form-urlencoded"
+          },
+          "body": "@{concat('client_id=', parameters('clientId'), '&client_secret=', parameters('clientSecret'), '&grant_type=client_credentials&scope=https://management.azure.com/.default')}"
+        }
+      },
+      "Parse_Token": {
+        "type": "ParseJson",
+        "runAfter": { "Get_AAD_Token": [ "Succeeded" ] },
+        "inputs": {
+          "content": "@body('Get_AAD_Token')",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "access_token": { "type": "string" },
+              "token_type": { "type": "string" },
+              "expires_in": { "type": "integer" }
+            },
+            "required": [ "access_token" ]
+          }
+        }
+      },
+      "Get_Capacity": {
+        "type": "Http",
+        "runAfter": { "Parse_Token": [ "Succeeded" ] },
+        "inputs": {
+          "method": "GET",
+          "uri": "@{concat('https://management.azure.com/subscriptions/', parameters('subscriptionId'), '/resourceGroups/', parameters('resourceGroup'), '/providers/Microsoft.PowerBIDedicated/capacities/', parameters('capacityName'), '?api-version=2021-01-01')}",
+          "headers": {
+            "Authorization": "Bearer @{body('Parse_Token')?['access_token']}"
+          }
+        }
+      },
+      "If_Fired_ScaleUp": {
+        "type": "If",
+        "runAfter": { "Get_Capacity": [ "Succeeded" ] },
+        "expression": "@equals(triggerBody()?['data']?['essentials']?['monitorCondition'], 'Fired')",
+        "actions": {
+          "If_Not_Already_Up": {
+            "type": "If",
+            "expression": "@not(equals(body('Get_Capacity')?['sku']?['name'], parameters('targetSkuOnFired')))",
+            "actions": {
+              "Scale_Up": {
+                "type": "Http",
+                "inputs": {
+                  "method": "PATCH",
+                  "uri": "@{concat('https://management.azure.com/subscriptions/', parameters('subscriptionId'), '/resourceGroups/', parameters('resourceGroup'), '/providers/Microsoft.PowerBIDedicated/capacities/', parameters('capacityName'), '?api-version=2021-01-01')}",
+                  "headers": {
+                    "Authorization": "Bearer @{body('Parse_Token')?['access_token']}",
+                    "Content-Type": "application/json"
+                  },
+                  "body": {
+                    "sku": {
+                      "name": "@{parameters('targetSkuOnFired')}",
+                      "tier": "PBIE_Azure"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "If_Resolved_ScaleDown": {
+        "type": "If",
+        "runAfter": { "If_Fired_ScaleUp": [ "Succeeded", "Skipped" ] },
+        "expression": "@equals(triggerBody()?['data']?['essentials']?['monitorCondition'], 'Resolved')",
+        "actions": {
+          "If_Not_Already_Down": {
+            "type": "If",
+            "expression": "@not(equals(body('Get_Capacity')?['sku']?['name'], parameters('targetSkuOnResolved')))",
+            "actions": {
+              "Scale_Down": {
+                "type": "Http",
+                "inputs": {
+                  "method": "PATCH",
+                  "uri": "@{concat('https://management.azure.com/subscriptions/', parameters('subscriptionId'), '/resourceGroups/', parameters('resourceGroup'), '/providers/Microsoft.PowerBIDedicated/capacities/', parameters('capacityName'), '?api-version=2021-01-01')}",
+                  "headers": {
+                    "Authorization": "Bearer @{body('Parse_Token')?['access_token']}",
+                    "Content-Type": "application/json"
+                  },
+                  "body": {
+                    "sku": {
+                      "name": "@{parameters('targetSkuOnResolved')}",
+                      "tier": "PBIE_Azure"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "outputs": {}
+  },
+  "parameters": {
+    "tenantId": { "type": "String", "value": "" },
+    "clientId": { "type": "String", "value": "" },
+    "clientSecret": { "type": "SecureString", "value": "" },
+    "subscriptionId": { "type": "String", "value": "" },
+    "resourceGroup": { "type": "String", "value": "" },
+    "capacityName": { "type": "String", "value": "" },
+    "targetSkuOnFired": { "type": "String", "value": "A2" },
+    "targetSkuOnResolved": { "type": "String", "value": "A1" }
+  }
+}
